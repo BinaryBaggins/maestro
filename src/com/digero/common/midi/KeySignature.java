@@ -4,14 +4,13 @@ import javax.sound.midi.InvalidMidiDataException;
 import javax.sound.midi.MetaMessage;
 
 import com.digero.common.abc.Accidental;
+import com.digero.common.i18n.UIText;
 
 /**
  * Representation of a MIDI key signature.
  */
 @SuppressWarnings("HardCodedStringLiteral")
 public class KeySignature implements MidiConstants {
-	private static final String INVALID_KEY_SIGNATURE = "Invalid key signature: ";
-
 	public static final KeySignature C_MAJOR = new KeySignature(0, true);
 
 	public final byte sharpsFlats;
@@ -19,7 +18,7 @@ public class KeySignature implements MidiConstants {
 
 	public KeySignature(int sharpsFlats, boolean major) {
 		if (sharpsFlats < -7 || sharpsFlats > 7)
-			throw new IllegalArgumentException("Key signatures can't have more than 7 sharps or flats");
+			throw new IllegalArgumentException(UIText.get("common.keysignature.too.many.accidentals"));
 
 		this.sharpsFlats = (byte) sharpsFlats;
 		this.mode = major ? KeyMode.MAJOR : KeyMode.MINOR;
@@ -27,7 +26,7 @@ public class KeySignature implements MidiConstants {
 
 	public KeySignature(int sharpsFlats, KeyMode mode) {
 		if (sharpsFlats < -7 || sharpsFlats > 7)
-			throw new IllegalArgumentException("Key signatures can't have more than 7 sharps or flats");
+			throw new IllegalArgumentException(UIText.get("common.keysignature.too.many.accidentals"));
 
 		this.sharpsFlats = (byte) sharpsFlats;
 		this.mode = mode;
@@ -52,6 +51,19 @@ public class KeySignature implements MidiConstants {
 		}
 	}
 
+	/**
+	 * A key read from ABC (K:) as a MIDI key signature can say it: MIDI has major and minor keys only, so a mode is the
+	 * major key with its sharps or flats (D dorian as C major, D mixolydian as G major), which notation software shows
+	 * as the right key signature; aeolian is minor, ionian major. Major and minor keys are returned as they are.
+	 */
+	public static KeySignature fromAbc(KeySignature key) {
+		return switch (key.mode) {
+			case MAJOR, MINOR -> key;
+			case AEOLIAN -> new KeySignature(key.sharpsFlats, KeyMode.MINOR);
+			default -> new KeySignature(key.sharpsFlats, KeyMode.MAJOR);
+		};
+	}
+
 	public MetaMessage toMidiMessage() {
 		try {
 			MetaMessage midiMessage = new MetaMessage();
@@ -67,7 +79,7 @@ public class KeySignature implements MidiConstants {
 
 	public KeySignature(String str) {
 		if (str.isEmpty())
-			throw new IllegalArgumentException(INVALID_KEY_SIGNATURE + str);
+			throw new IllegalArgumentException(UIText.get("common.keysignature.invalid", str));
 
 		String keyPart;
 		if (str.length() == 1) {
@@ -84,7 +96,7 @@ public class KeySignature implements MidiConstants {
 
 		this.mode = KeyMode.parseMode(suffix);
 		if (this.mode == null)
-			throw new IllegalArgumentException(INVALID_KEY_SIGNATURE + str);
+			throw new IllegalArgumentException(UIText.get("common.keysignature.invalid", str));
 
 		String[] keys = modeToKeys(this.mode);
 		for (int i = 0; i < keys.length; i++) {
@@ -93,14 +105,15 @@ public class KeySignature implements MidiConstants {
 				return;
 			}
 		}
-		throw new IllegalArgumentException(INVALID_KEY_SIGNATURE + str);
+		throw new IllegalArgumentException(UIText.get("common.keysignature.invalid", str));
 	}
 
 	public KeySignature transpose(int semitones) {
 		if (semitones % 12 == 0)
 			return this;
 
-		int x = (semitones * -5) % 12;
+		// Each semitone up is 7 fifths up, the same as 5 down; from this key's own sharps or flats
+		int x = (sharpsFlats + semitones * -5) % 12;
 
 		if (x > 6) {
 			x -= 12;

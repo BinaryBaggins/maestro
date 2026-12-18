@@ -2,10 +2,12 @@ package com.digero.maestro.abc;
 
 import static java.awt.Frame.getFrames;
 
+import java.awt.*;
 import java.io.File;
 import java.io.FileNotFoundException;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.lang.reflect.InvocationTargetException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -14,28 +16,21 @@ import java.text.SimpleDateFormat;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
-import java.util.ArrayList;
-import java.util.Collection;
-import java.util.Collections;
-import java.util.Date;
-import java.util.HashSet;
+import java.util.*;
 import java.util.List;
-import java.util.Set;
-import java.util.SortedMap;
-import java.util.TreeMap;
 import java.util.Map.Entry;
 import java.util.logging.Level;
 import java.util.logging.Logger;
-import java.util.NavigableMap;
 
 import javax.sound.midi.InvalidMidiDataException;
-import javax.swing.DefaultListModel;
-import javax.swing.JOptionPane;
+import javax.swing.*;
 import javax.xml.xpath.XPathExpressionException;
 
 import com.aifel.abctools.AbcTools;
 import com.digero.common.abc.AbcConstants;
 import com.digero.common.abc.VersionsWithIssues;
+import com.digero.common.abctomidi.AbcTunebook;
+import com.digero.common.abctomidi.FileAndData;
 import com.digero.common.util.*;
 import com.digero.maestro.view.*;
 import org.jetbrains.annotations.NotNull;
@@ -69,7 +64,7 @@ public class AbcSong implements IDiscardable, AbcMetadataSource {
 	
 	public static final String MSX_FILE_DESCRIPTION = UIText.get("maestro.0.project", MaestroMain.APP_NAME);
 	public static final String MSX_FILE_DESCRIPTION_PLURAL = UIText.get("maestro.0.projects", MaestroMain.APP_NAME);
-	public static final Version SONG_FILE_VERSION = new Version(4, 6, 26, 300);// Keep build above 117 to make earlier
+	public static final Version SONG_FILE_VERSION = new Version(4, 7, 3, 300);// Keep build above 117 to make earlier
 																				// Maestro releases know msx is
 																				// made by newer version.
 
@@ -86,6 +81,8 @@ public class AbcSong implements IDiscardable, AbcMetadataSource {
 	private String note = "";// not continuously updated
     private String lyrics = "";// not continuously updated
 	private List<LyricLine> lyricLines = null;// not continuously updated
+	private int abcImportVersion = 1;
+	private Boolean sourceAbcWasMadeForLotro = null;
 	private boolean badger = false;
 	private float tempoFactor = 1.0f;
 	private int newTempo = 120;
@@ -126,6 +123,8 @@ public class AbcSong implements IDiscardable, AbcMetadataSource {
 	private AbcExporter abcExporter;
 	private File sourceFile; // The MIDI or ABC file that this song was loaded from
 	private File newSourceFile = null;
+	private String sourceAbcText = null;
+	private Integer sourceAbcBPM = null;
 	public final static String errorString = "ERROR";
 	private File exportFile; // The ABC export file
 	private File projectFile; // The XML Maestro song file
@@ -160,7 +159,7 @@ public class AbcSong implements IDiscardable, AbcMetadataSource {
 
 	private boolean degraded = false;
 
-    public AbcSong(File file, PartAutoNumberer partAutoNumberer, PartNameTemplate partNameTemplate,
+	public AbcSong(File file, PartAutoNumberer partAutoNumberer, PartNameTemplate partNameTemplate,
 			ExportFilenameTemplate exportFilenameTemplate, InstrNameSettings instrNameSettings,
 			FileResolver fileResolver, MiscSettings miscSettings, SaveAndExportSettings saveAndExportSettings)
 			throws IOException, InvalidMidiDataException, FileParseException, SAXException {
@@ -229,6 +228,7 @@ public class AbcSong implements IDiscardable, AbcMetadataSource {
 		ignoreMidiText = false;
 
 		lyricLines = null;
+		lyrics = "";
 
         CountIn.setLastCountIn(null);
 
@@ -245,6 +245,7 @@ public class AbcSong implements IDiscardable, AbcMetadataSource {
 	private void initFromMidi(File file, MiscSettings miscSettings, SaveAndExportSettings saveSettings)
 			throws IOException, InvalidMidiDataException, FileParseException {
 		sourceFile = file;
+		abcImportVersion = 2; // If later switch source file to abc: New songs play the repeats and dont use wrong tempo; saved in the project
 		usingOldVelocities = miscSettings.ignoreExpressionMessages;
 		TimingMode mode = TimingMode.getFromSettings(saveSettings.defaultTiming);
 		setTimings(mode.organic, mode.multistage, mode.mixTimings, mode.swing, mode.priority, mode.upgraded);
@@ -274,7 +275,47 @@ public class AbcSong implements IDiscardable, AbcMetadataSource {
 		AbcToMidi.Params params = new AbcToMidi.Params(file);
 		params.abcInfo = abcInfo;
 		params.useLotroInstruments = false;
+		abcImportVersion = 2; // New songs play the repeats and dont use wrong tempo; saved in the project
+		// Standard ABC (folk tunes) plays at its written pitch; ABC made for LotRO keeps its instrument octaves. Saved.
+		sourceAbcWasMadeForLotro = AbcToMidi.isMadeForLotro(params.filesData);
+		if (sourceAbcWasMadeForLotro == null) {
+			Boolean result = askMadeForLotro(file.getName());
+			if (result == null) {
+				throw new FileParseException("User did not decide on Abc type", file.getName());
+			}
+			sourceAbcWasMadeForLotro = result;
+		}
+		chooseAbc(params, file);
+
+		boolean standardAbc = abcImportVersion > 1 && Boolean.FALSE.equals(sourceAbcWasMadeForLotro);
+		params.standardPitch = standardAbc;
+		params.expandRepeats = standardAbc;
+		params.specTempo = standardAbc;
+		params.chordAccompaniment = standardAbc;
+		params.standard2011 = standardAbc;
 		// params.stereo = false;
+		
+		// Only the standard reading counts a bare Q: in unit notes (specTempo), so only it gets the notice
+		AbcToMidi.BareTempo bareTempo = AbcToMidi.bareTempo(params);
+		if (bareTempo != null) {
+			Component parent = null;
+			for (Frame frame : Frame.getFrames()) {
+				if (frame.isVisible()) {
+					parent = frame;
+					break;
+				}
+			}
+			if (bareTempo.bpm() == -1) {
+				JOptionPane.showMessageDialog(parent, UIText.get("common.abctomidi.no.tempo", String.valueOf(bareTempo.bpm()),
+								bareTempo.unitNote(), bareTempo.beat()), UIText.get("common.abctomidi.bare.tempo.title"),
+						JOptionPane.INFORMATION_MESSAGE);
+			} else {
+				JOptionPane.showMessageDialog(parent, UIText.get("common.abctomidi.bare.tempo", String.valueOf(bareTempo.bpm()),
+								bareTempo.unitNote(), bareTempo.beat()), UIText.get("common.abctomidi.bare.tempo.title"),
+						JOptionPane.INFORMATION_MESSAGE);
+			}
+		}
+
 		usingOldVelocities = true;// The abc volumes are tuned to old volume scheme
 		usingOldTempos = true;
 		usingNewMidiLayout = 1;
@@ -285,70 +326,123 @@ public class AbcSong implements IDiscardable, AbcMetadataSource {
 		composer = sequenceInfo.getComposer();
 		keySignature = (ICompileConstants.SHOW_KEY_FIELD) ? abcInfo.getKeySignature() : KeySignature.C_MAJOR;
 		timeSignature = abcInfo.getTimeSignature();
+		sourceAbcBPM = abcInfo.getGuessedTempoBPM();
+		if (sequenceInfo.getDataCache() != null) {
+			copyright = sequenceInfo.getDataCache().getCopyright();
+			lyrics = sequenceInfo.getDataCache().getLyrics();
+		} else {
+			lyrics = "";
+		}
+		if (sourceAbcWasMadeForLotro) {
+			int t = 0;
+			// Since parts with zero part numbers will be assigned 999,
+			// and 999 could be assigned already, we iterate till we find a free number:
+			Set<Integer> pNumbers = new HashSet<>();
+			for (TrackInfo trackInfo : sequenceInfo.getTrackList()) {
+				if (!trackInfo.hasEvents()) {
+					t++;
+					continue;
+				}
 
-		int t = 0;
-		// Since parts with zero part numbers will be assigned 999,
-		// and 999 could be assigned already, we iterate till we find a free number:
-		Set<Integer> pNumbers = new HashSet<>();
-		for (TrackInfo trackInfo : sequenceInfo.getTrackList()) {
-			if (!trackInfo.hasEvents()) {
+				AbcPart newPart = new AbcPart(this);
+
+				newPart.setTitle(abcInfo.getPartName(t));
+				int pNumber = abcInfo.getPartNumber(t);
+				if (pNumber == 0) pNumber = 999;
+				while (pNumbers.contains(pNumber)) {
+					pNumber--;
+					if (pNumber < 1) {
+						throw new RuntimeException("Part number error");
+					}
+				}
+				pNumbers.add(pNumber);
+				newPart.setPartNumber(pNumber);
+				newPart.setPartNumberManuallyAssigned(true, true);// what is loaded from abc we consider manually assigned numbers
+				newPart.setTrackEnabled(t, true);
+				newPart.setUserPan(abcInfo.getUserPan(t));
+
+				Set<Integer> midiInstruments = trackInfo.getInstruments();
+				for (LotroInstrument lotroInst : LotroInstrument.values()) {
+					if (midiInstruments.contains(lotroInst.midi.id())) {
+						newPart.setInstrument(lotroInst);
+						break;
+					}
+				}
+				if (newPart.getInstrument() == LotroInstrument.STUDENT_FIDDLE) {
+					newPart.setStudentFromABC(true);
+				}
+				populateFirstNumbers();
+				newPart.firstNumber = partAutoNumberer.getFirstNumber(newPart.getInstrument());
+				int ins = Collections.binarySearch(parts, newPart, partAutoNumberer.getComparator());
+				if (ins < 0)
+					ins = -ins - 1;
+				parts.add(ins, newPart);
+
+				newPart.addAbcListener(abcPartListener);
 				t++;
-				continue;
 			}
-
-			AbcPart newPart = new AbcPart(this);
-
-			newPart.setTitle(abcInfo.getPartName(t));
-			int pNumber = abcInfo.getPartNumber(t);
-			if (pNumber == 0) pNumber = 999;
-			while (pNumbers.contains(pNumber)) {
-				pNumber--;
-				if (pNumber < 1) {
-					throw new RuntimeException("Part number error");
-				}
-			}
-			pNumbers.add(pNumber);
-			newPart.setPartNumber(pNumber);
-            newPart.setPartNumberManuallyAssigned(true, true);// what is loaded from abc we consider manually assigned numbers
-			newPart.setTrackEnabled(t, true);
-			newPart.setUserPan(abcInfo.getUserPan(t));
-
-			Set<Integer> midiInstruments = trackInfo.getInstruments();
-			for (LotroInstrument lotroInst : LotroInstrument.values()) {
-				if (midiInstruments.contains(lotroInst.midi.id())) {
-					newPart.setInstrument(lotroInst);
-					break;
-				}
-			}
-			if (newPart.getInstrument() == LotroInstrument.STUDENT_FIDDLE) {
-				newPart.setStudentFromABC(true);
-			}
-			populateFirstNumbers();
-			newPart.firstNumber = partAutoNumberer.getFirstNumber(newPart.getInstrument());
-			int ins = Collections.binarySearch(parts, newPart, partAutoNumberer.getComparator());
-			if (ins < 0)
-				ins = -ins - 1;
-			parts.add(ins, newPart);
-			
-			newPart.addAbcListener(abcPartListener);
-			t++;
 		}
 
-
 		tripletTiming = abcInfo.hasTriplets();
-		mixTiming = abcInfo.hasMixTimings();
-		organic = abcInfo.isOrganic();
-		organic2 = abcInfo.isOrganic2();
-        upgraded = abcInfo.isOrganicV2();
+		if (abcInfo.hasTimingInfo()) {
+			mixTiming = abcInfo.hasMixTimings();
+			organic = abcInfo.isOrganic();
+			organic2 = abcInfo.isOrganic2();
+			upgraded = abcInfo.isOrganicV2();
+		} else {
+			TimingMode tm = TimingMode.getFromSettings(saveAndExportSettings.defaultTiming);
+			setTimings(tm.organic, tm.multistage, tm.mixTimings, tm.swing, tm.priority, tm.upgraded);
+		}
 		priorityActive = false;
 		transcriber = abcInfo.getTranscriber();
 		genre = abcInfo.getGenre();
 		mood = abcInfo.getMood();
 		dynamicsMethod = Chord.CalcDynamics.LOUDEST;
 		setTempoFactor(abcInfo.getPrimaryTempoBPM(), abcInfo.getPrimaryTempoBPM());
-		lyrics = "";
 		lyricLines = null;
         note = "";
+	}
+
+	/**
+	 * Asks whether an ABC file that shows no sign either way (AbcToMidi.isMadeForLotro gave null) is made for Lotro.
+	 *
+	 * @return TRUE or FALSE, or null if the dialog was closed. Without a screen (headless): TRUE, the reading Maestro
+	 *         always used.
+	 */
+	private static Boolean askMadeForLotro(String fileName) {
+		if (GraphicsEnvironment.isHeadless())
+			return Boolean.TRUE;
+		Boolean[] answer = new Boolean[1];
+		Runnable ask = () -> {
+			Component parent = null;
+			for (Frame frame : Frame.getFrames()) {
+				if (frame.isVisible()) {
+					parent = frame;
+					break;
+				}
+			}
+			String[] options = { "Made for Lotro", "Standard ABC" };
+			int result = JOptionPane.showOptionDialog(parent,
+					"<html>Is " + fileName + " made for Lotro, or is it standard ABC (e.g. a folk tune)?<br>"
+							+ "Nothing in the file tells. ABC made for Lotro is written an octave lower than standard ABC,<br>"
+							+ "so the wrong choice puts every part an octave off and can be interpreted differently." +
+							  " The choice is saved with the project.</html>",
+					"ABC file type", JOptionPane.DEFAULT_OPTION, JOptionPane.QUESTION_MESSAGE, null, options, options[0]);
+			answer[0] = (result == 0) ? Boolean.TRUE : (result == 1) ? Boolean.FALSE : null;
+		};
+		if (SwingUtilities.isEventDispatchThread()) {
+			ask.run();
+		} else {
+			try {
+				SwingUtilities.invokeAndWait(ask);
+			} catch (InterruptedException e) {
+				Thread.currentThread().interrupt();
+				return null;
+			} catch (InvocationTargetException e) {
+				throw new RuntimeException(e.getCause());
+			}
+		}
+		return answer[0];
 	}
 
 	/**
@@ -425,23 +519,34 @@ public class AbcSong implements IDiscardable, AbcMetadataSource {
                 }
 			}
 
-			dynamicsMethod = Chord.CalcDynamics.fromString(SaveUtil.parseValue(songEle, "exportSettings/@calcDynamics", Chord.CalcDynamics.LOUDEST.name()));
-			usingOldVelocities = SaveUtil.parseValue(songEle, "importSettings/@useOldVelocities", true);// must be
+			usingOldVelocities = SaveUtil.parseValue(songEle, "importSettings/@useOldVelocities", true);// must all be
 			usingOldTempos     = SaveUtil.parseValue(songEle, "importSettings/@useOldTempos", true);    // before
 			usingNewMidiLayout = SaveUtil.parseValue(songEle, "importSettings/@useNewMidiLayout", 0);    // tryToLoadFromFile
 			ignoreZeroChannelVolume = SaveUtil.parseValue(songEle, "importSettings/@ignoreZeroChannelVolume", false);
-			
+			abcImportVersion = SaveUtil.parseValue(songEle, "importSettings/@abcImportVersion", 1);
+			String sourceMadeForLotro = SaveUtil.parseValue(songEle, "importSettings/@sourceAbcWasMadeForLotro", (String) null);
+			sourceAbcWasMadeForLotro = (sourceMadeForLotro == null) ? null : Boolean.valueOf(sourceMadeForLotro);
+
 			sourceFile = SaveUtil.parseValue(songEle, "sourceFile", (File) null);
 			if (sourceFile == null) {
 				throw SaveUtil.missingValueException(songEle, "<sourceFile>");
 			}
 			File origSourceFile = sourceFile;
 
+			Element abcElement = XmlUtil.selectSingleElement(songEle, "abc");
+			if (abcElement != null) {
+				sourceAbcText = abcElement.getTextContent();
+				sourceAbcBPM = SaveUtil.parseValue(abcElement, "@bpm", -1);
+				if (sourceAbcBPM == -1) {
+					sourceAbcBPM = null;
+				}
+			}
+
 			exportFile = SaveUtil.parseValue(songEle, "exportFile", exportFile);
 
 			sequenceInfo = null;
 			String name = sourceFile.getName().toLowerCase();
-			boolean isAbc = name.endsWith(Util.ABC_FILE_EXTENSION) || name.endsWith(Util.TXT_FILE_EXTENSION);
+			boolean isAbc = name.endsWith(Util.ABC_FILE_EXTENSION) || name.endsWith(Util.TXT_FILE_EXTENSION) || sourceAbcText != null;
 			int attempts = 0;
 			while (sequenceInfo == null) {
 				if (++attempts > 20) {
@@ -503,7 +608,8 @@ public class AbcSong implements IDiscardable, AbcMetadataSource {
 			if (ICompileConstants.SHOW_KEY_FIELD)
 				keySignature = SaveUtil.parseValue(songEle, "exportSettings/@keySignature", keySignature);
 			timeSignature = SaveUtil.parseValue(songEle, "exportSettings/@timeSignature", timeSignature);
-			
+
+			dynamicsMethod = Chord.CalcDynamics.fromString(SaveUtil.parseValue(songEle, "exportSettings/@calcDynamics", Chord.CalcDynamics.LOUDEST.name()));
 			organic = SaveUtil.parseValue(songEle, "exportSettings/@organic", false);
 			organic2 = SaveUtil.parseValue(songEle, "exportSettings/@organic-multi-stage", false);
             int orgVersion = SaveUtil.parseValue(songEle, "exportSettings/@organic-version", 1);
@@ -653,23 +759,55 @@ public class AbcSong implements IDiscardable, AbcMetadataSource {
 			if (isAbc) {
 				AbcInfo abcInfo = new AbcInfo();
 
-				AbcToMidi.Params params = new AbcToMidi.Params(newSourceFile);
+				// The abc kept in the project; without it (an older project, a replaced source) the file is used.
+				boolean keptText = sourceAbcText != null;
+				AbcToMidi.Params params = keptText ? new AbcToMidi.Params(sourceAbcText, newSourceFile)
+						: new AbcToMidi.Params(newSourceFile);
+				if (keptText) params.savedTempoBPM = sourceAbcBPM;
 				params.abcInfo = abcInfo;
 				params.useLotroInstruments = false;
-                params.warningHandler = warningHandler;
+				params.warningHandler = warningHandler;
+				if (abcImportVersion > 1 && sourceAbcWasMadeForLotro == null) {
+					// Not decided for this source yet (a MIDI project whose source became this ABC file): decide once,
+					// saved with the project
+					sourceAbcWasMadeForLotro = AbcToMidi.isMadeForLotro(params.filesData);
+					if (sourceAbcWasMadeForLotro == null) {
+						Boolean result = askMadeForLotro(newSourceFile.getName());
+						if (result == null) {
+							throw new FileParseException(UIText.get("maestro.abctomidi.no.choice"), newSourceFile.getName());
+						}
+						sourceAbcWasMadeForLotro = result;
+					}
+				}
+				boolean standardAbc = abcImportVersion > 1 && Boolean.FALSE.equals(sourceAbcWasMadeForLotro);
+				params.standardPitch = standardAbc;
+				params.standard2011 =  standardAbc;
+				params.expandRepeats = standardAbc;
+				params.chordAccompaniment = standardAbc;
+				params.specTempo = standardAbc;
 				// params.stereo = false;
+				if (!keptText)
+					chooseAbc(params, newSourceFile);
 				usingOldVelocities = true;// The abc volumes are tuned to old volume scheme
 				usingOldTempos = true;
 				usingNewMidiLayout = 1;
 				sequenceInfo = SequenceInfo.fromAbc(params, miscSettings, usingOldVelocities, ignoreMidiText, usingNewMidiLayout);
 
-				organic = abcInfo.isOrganic();
-				organic2 = abcInfo.isOrganic2();
-                upgraded = abcInfo.isOrganicV2();
+				// The project xml has timings info already, they should be honored instead.
+				// But since this is set before the project read those, its fine.
+				if (abcInfo.hasTimingInfo()) {
+					mixTiming = abcInfo.hasMixTimings();
+					organic = abcInfo.isOrganic();
+					organic2 = abcInfo.isOrganic2();
+					upgraded = abcInfo.isOrganicV2();
+				} else {
+					TimingMode tm = TimingMode.getFromSettings(saveAndExportSettings.defaultTiming);
+					setTimings(tm.organic, tm.multistage, tm.mixTimings, tm.swing, tm.priority, tm.upgraded);
+				}
 				tripletTiming = abcInfo.hasTriplets();
-				mixTiming = abcInfo.hasMixTimings();
 				priorityActive = false;
 				transcriber = abcInfo.getTranscriber();
+				sourceAbcBPM = abcInfo.getGuessedTempoBPM();
 			} else {
 				sequenceInfo = SequenceInfo.fromMidi(newSourceFile, miscSettings, usingOldVelocities, usingOldTempos, ignoreZeroChannelVolume, ignoreMidiText, usingNewMidiLayout);
 			}
@@ -683,14 +821,39 @@ public class AbcSong implements IDiscardable, AbcMetadataSource {
 			timeSignature = sequenceInfo.getTimeSignature();
 		} catch (FileNotFoundException e) {
 			String msg = UIText.get("maestro.could.not.find.the.file.used.to.create.this.song.0", newSourceFile);
+			sourceAbcText = null;
+			sourceAbcBPM = null;
 			newSourceFile = fileResolver.locateFile(newSourceFile, msg);
 		} catch (InvalidMidiDataException | IOException | FileParseException e) {
 			String msg = UIText.get("maestro.could.not.load.the.file.used.to.create.this.song.0.1", newSourceFile, e.getMessage());
+			sourceAbcText = null;
+			sourceAbcBPM = null;
 			newSourceFile = fileResolver.resolveFile(newSourceFile, msg);
 		}
 		if (storeNewSourceFile) {
 			sourceFile = newSourceFile;
 		}
+	}
+
+	/**
+	 * The abc of a new source: a songbook (standard ABC, many X: tunes) asks for its tune, and what is parsed is kept in
+	 * the project, so it doesn't depend on the file any more. The filename is kept though.
+	 */
+	private void chooseAbc(AbcToMidi.Params params, File file) throws FileParseException {
+		if (Boolean.FALSE.equals(sourceAbcWasMadeForLotro)) {
+			AbcTunebook book = new AbcTunebook(params.filesData.getFirst().lines);
+			if (book.tunes().size() > 1) {
+				TunebookDialog.Result chosen = TunebookDialog.show(null, book, file);
+				switch (chosen.choice()) {
+					case TUNE -> params.filesData = new ArrayList<>(List.of(new FileAndData(file,
+							book.tuneLines(chosen.tune()), AbcToMidi.tuneAloneName(file))));
+					case ALL_AS_PARTS -> {
+					}
+					case CANCEL -> throw new FileParseException(UIText.get("maestro.abctomidi.no.choice"), file.getName());
+				}
+			}
+		}
+		sourceAbcText = XmlUtil.sanitizeForCdata(String.join("\n", params.filesData.getFirst().lines));
 	}
 	
 	public void convertTunelinesToLongs () {
@@ -907,6 +1070,12 @@ public class AbcSong implements IDiscardable, AbcMetadataSource {
 			}
 		}
 
+		if (sourceAbcText != null && !sourceAbcText.isEmpty()) {
+			Element abcEle = (Element) songEle.appendChild(doc.createElement("abc"));
+			abcEle.appendChild(doc.createCDATASection(XmlUtil.sanitizeForCdata(sourceAbcText)));
+			if (sourceAbcBPM != null) abcEle.setAttribute("bpm", Integer.toString(sourceAbcBPM));
+		}
+
 		return doc;
 	}
 
@@ -950,7 +1119,9 @@ public class AbcSong implements IDiscardable, AbcMetadataSource {
 		importSettingsEle.setAttribute("useOldVelocities", String.valueOf(usingOldVelocities));
 		importSettingsEle.setAttribute("useOldTempos", String.valueOf(usingOldTempos));
 		importSettingsEle.setAttribute("useNewMidiLayout", String.valueOf(usingNewMidiLayout));
-		if (ignoreZeroChannelVolume) importSettingsEle.setAttribute("ignoreZeroChannelVolume", String.valueOf(ignoreZeroChannelVolume)); 
+		importSettingsEle.setAttribute("abcImportVersion", String.valueOf(abcImportVersion));
+		if (sourceAbcWasMadeForLotro != null) importSettingsEle.setAttribute("sourceAbcWasMadeForLotro", String.valueOf(sourceAbcWasMadeForLotro));
+		if (ignoreZeroChannelVolume) importSettingsEle.setAttribute("ignoreZeroChannelVolume", String.valueOf(ignoreZeroChannelVolume));
 		if (importSettingsEle.getAttributes().getLength() > 0 || importSettingsEle.getChildNodes().getLength() > 0)
 			songEle.appendChild(importSettingsEle);
 	}
@@ -1025,7 +1196,7 @@ public class AbcSong implements IDiscardable, AbcMetadataSource {
                 view.write("Genre", StandardCharsets.UTF_16LE.encode(getGenre()));
                 view.write("Mood", StandardCharsets.UTF_16LE.encode(getMood()));
                 view.write("Number of parts", StandardCharsets.UTF_16LE.encode(Integer.toString(getActivePartCount())));
-                view.write("Tempo", StandardCharsets.UTF_16LE.encode(getTempoBPM() + " BPM"));
+				view.write("Tempo", StandardCharsets.UTF_16LE.encode(getTempoBPM() + " BPM"));
                 view.write("Duration", StandardCharsets.UTF_16LE.encode(Util.formatDurationM(getSongLengthMicros())));
                 view.write("Export Tool", StandardCharsets.UTF_16LE.encode(appName+" v"+MaestroMain.APP_VERSION));
                 view.write("Export Date", StandardCharsets.UTF_16LE.encode(new SimpleDateFormat("yyyy-MM-dd HH:mm:ss").format(new Date())));
@@ -1461,6 +1632,8 @@ public class AbcSong implements IDiscardable, AbcMetadataSource {
 	
 	public void setSourceFile(File sourceFile) {
 		this.sourceFile = sourceFile;
+		this.sourceAbcText = null;
+		this.sourceAbcBPM = null;
 	}
 
 	@Override
@@ -1470,6 +1643,26 @@ public class AbcSong implements IDiscardable, AbcMetadataSource {
 			ret = sourceFile.getName();
 		}
 		return ret;
+	}
+
+	/**
+	 * The source is replaced by a different file: how to read it, if it's ABC, is decided again when it's loaded
+	 * (tryToLoadFromFile). Returns what to restore if the replacement fails.
+	 */
+	public Object[] resetAbcReading() {
+		Object[] previous = { abcImportVersion, sourceAbcWasMadeForLotro, sourceAbcText, sourceAbcBPM};
+		abcImportVersion = 2; // Repeats played, Q: note length counts
+		sourceAbcWasMadeForLotro = null; // Detected on load
+		sourceAbcText = null;
+		sourceAbcBPM = null;
+		return previous;
+	}
+
+	public void restoreAbcReading(Object[] previous) {
+		abcImportVersion = (Integer) previous[0];
+		sourceAbcWasMadeForLotro = (Boolean) previous[1];
+		sourceAbcText = (String) previous[2];
+		sourceAbcBPM = (Integer) previous[3];
 	}
 
 	public File getProjectFile() {
@@ -2052,10 +2245,16 @@ public class AbcSong implements IDiscardable, AbcMetadataSource {
         this.allPans = other.allPans;//pointer copy
         this.upgraded = other.upgraded;
 		this.singleStageVer = other.singleStageVer;
+		this.mergeVersion = other.mergeVersion;
+		this.abcImportVersion = other.abcImportVersion;
+		this.sourceAbcWasMadeForLotro = other.sourceAbcWasMadeForLotro;
+		this.degraded = other.degraded;
 
         // read-only/shared services.
         this.sequenceInfo = other.sequenceInfo;// lets assume the midi don't change while we work, then this is immutable
         this.timingInfo = other.timingInfo;// would be time-consuming to deep copy, plus it's kinda immutable
+		this.sourceAbcText = other.sourceAbcText;
+		this.sourceAbcBPM = other.sourceAbcBPM;
 
         // settings classes
         this.partAutoNumberer = new PartAutoNumberer(other.partAutoNumberer);

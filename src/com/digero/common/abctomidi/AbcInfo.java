@@ -37,7 +37,11 @@ public class AbcInfo implements AbcConstants, IBarNumberCache {
 
     private static final String CORRUPT_ABC_WARNING_ID = UIText.get("common.possible.corrupt.abc");
 
-    private static class PartInfo {
+	public boolean hasTimingInfo() {
+		return hasTimingsInfo;
+	}
+
+	private static class PartInfo {
         private MidiEvent panEvent = null;
         private int number = 1;
 		private LotroInstrument instrument = LotroInstrument.DEFAULT_INSTRUMENT;
@@ -55,23 +59,28 @@ public class AbcInfo implements AbcConstants, IBarNumberCache {
 	private List<File> abcFiles;
 	private String titlePrefix;
 	private Map<Character, String> metadata = new HashMap<>();
+	/** C: T: Z: of a file header, for a song whose parts have none of their own (setFileHeaderMetadata) */
+	private final Map<Character, String> headerMetadata = new HashMap<>();
 	private NavigableMap<Long, Integer> bars = new TreeMap<>();
 	private Map<Integer, AbcInfo.PartInfo> partInfoByIndex = new HashMap<>();
 	private NavigableSet<AbcRegion> regions;
 	private List<List<Integer>> partSetups;
 	private int primaryTempoBPM = 120;
+	private Integer guessedTempoBPM; // getGuessedTempoBPM
 	private boolean isOrganic = false;
 	private boolean isOrganic2 = false;
     private boolean isV2 = false;
 	private boolean hasTriplets = false;
 	private boolean hasTripletsSet = false;
 	private boolean hasMixTimings = false;
+	private boolean hasTimingsInfo = false;
 	private String issue = null;
 
 	private String songTitle = null;
 	private String songComposer = null;
 	private String songTranscriber = null;
 	private String songDuration = null;
+	private long songLengthMicros = 0;
 	private String genre = null;
 	private String mood = null;
 	private String exportTimestamp = null;
@@ -87,24 +96,29 @@ public class AbcInfo implements AbcConstants, IBarNumberCache {
 		abcFiles = null;
 		titlePrefix = null;
 		metadata.clear();
+		headerMetadata.clear();
 		bars.clear();
 		partInfoByIndex.clear();
 		regions = null;
 		partSetups = null;
 		primaryTempoBPM = 120;
+		guessedTempoBPM = null;
 		isOrganic = false;
 		isOrganic2 = false;
         isV2 = false;
 		hasTriplets = false;
 		hasTripletsSet = false;
 		hasMixTimings = false;
+		hasTimingsInfo = false;
 		songTitle = null;
 		songComposer = null;
 		songTranscriber = null;
 		songDuration = null;
+		songLengthMicros = 0;
 		genre = null;
 		mood = null;
 		exportTimestamp = null;
+		issue = null; // Else the next song read into this AbcInfo keeps the flawed-Maestro issue of the one before
 		abcCreator = null;
 		timeSignature = TimeSignature.FOUR_FOUR;
 		keySignature = KeySignature.C_MAJOR;
@@ -203,6 +217,14 @@ public class AbcInfo implements AbcConstants, IBarNumberCache {
 		return primaryTempoBPM;
 	}
 
+	/**
+	 * The song's tempo when it was guessed, as getPrimaryTempoBPM, or null (TuneInfo.getGuessedTempoBPM). A project
+	 * saves it and gives it back (Params.savedTempoBPM), so a later change to the guessing doesn't change the project.
+	 */
+	public Integer getGuessedTempoBPM() {
+		return guessedTempoBPM;
+	}
+
 	public boolean isEmpty() {
 		return empty;
 	}
@@ -274,12 +296,18 @@ public class AbcInfo implements AbcConstants, IBarNumberCache {
 		if (info == null || info.name == null)
 			return "Track " + trackIndex;
 
+		// Only a name that starts with the common T: prefix can lose it. The header track (0) gets the tune's title,
+		// which may come from %%part-name and be shorter than the prefix.
 		if (info.nameIsFromExtendedInfo || titlePrefix == null || titlePrefix.isEmpty()
-				|| titlePrefix.length() == info.name.length())
+				|| titlePrefix.length() == info.name.length() || !info.name.startsWith(titlePrefix))
 			return info.name;
 
-		return info.name.substring(titlePrefix.length()).trim();
+		// Without the "-" or ":" after the prefix ("My Song" and "My Song - Lute": "Lute"; fourth opinion BUG-16)
+		String rest = LEADING_SEPARATOR.matcher(info.name.substring(titlePrefix.length())).replaceFirst("").trim();
+		return rest.isEmpty() ? info.name : rest;
 	}
+
+	private static final Pattern LEADING_SEPARATOR = Pattern.compile("^[-:;\\s]+");
 
 	public String getPartFullName(int trackIndex) {
 		return Util.emptyIfNull(getPartFullName_MaybeNull(trackIndex));
@@ -305,7 +333,8 @@ public class AbcInfo implements AbcConstants, IBarNumberCache {
 	}
 
 	private String getMetadata_MaybeNull(char key) {
-		return metadata.get(Character.toUpperCase(key));
+		key = Character.toUpperCase(key);
+		return metadata.containsKey(key) ? metadata.get(key) : headerMetadata.get(key);
 	}
 
 	public int getPartStartLine(int trackIndex) {
@@ -348,6 +377,20 @@ public class AbcInfo implements AbcConstants, IBarNumberCache {
 			}
 		}
 		return max;
+	}
+
+	/**
+	 * A field of a file header (before the file's first X:). A tune's own field overrides it (ABC 2.1, 2.2.2), so its
+	 * C:, T: and Z: name the song only when no part has its own; the first file's header counts.
+	 */
+	void setFileHeaderMetadata(char key, String value) {
+		key = Character.toUpperCase(key);
+		if (key == 'C' || key == 'T' || key == 'Z') {
+			this.empty = false;
+			headerMetadata.putIfAbsent(key, value);
+		} else {
+			setMetadata(key, value);
+		}
 	}
 
 	void setMetadata(char key, String value) {
@@ -443,15 +486,20 @@ public class AbcInfo implements AbcConstants, IBarNumberCache {
                 break;
             case MIX_TIMINGS:
                 hasMixTimings = Boolean.parseBoolean(value.trim());
+				hasTimingsInfo = true;
                 break;
             case ORGANIC:
                 isOrganic = Boolean.parseBoolean(value.trim());
+				hasTimingsInfo = true;
                 break;
             case ORGANIC_MULTI_STAGE:
                 isOrganic2 = Boolean.parseBoolean(value.trim());
+				hasTimingsInfo = true;
                 break;
             case ORGANIC_VERSION:
-                isV2 = Integer.parseInt(value.trim()) == 2;
+                //isV2 = Integer.parseInt(value.trim()) == 2;
+				isV2 = "2".equals(value.trim());
+				hasTimingsInfo = true;
                 break;
             case SONG_DURATION:
                 songDuration = value.trim();
@@ -473,7 +521,7 @@ public class AbcInfo implements AbcConstants, IBarNumberCache {
                                 CORRUPT_ABC_WARNING_ID, UIText.get("common.potential.corrupted.abc.from.0", abcCreator), message);
 
                         if (action == WarningHandler.WarningAction.SKIP_FILE) {
-                            throw new FileParseException("Skipped file (possible corrupt abc source) by user request.", null);
+                            throw new FileParseException(UIText.get("common.abctomidi.skipped.corrupt.file"), null);
                         }
                     } else if (AppInfo.maestro || Preferences.userNodeForPackage(AbcPlayer.class).node("miscSettings")
                             .getBoolean("flawedMaestroPopup", true)) {
@@ -576,6 +624,10 @@ public class AbcInfo implements AbcConstants, IBarNumberCache {
 		this.empty = false;
 	}
 
+	void setGuessedTempoBPM(Integer guessedTempoBPM) {
+		this.guessedTempoBPM = guessedTempoBPM;
+	}
+
 	void setHasTriplets(boolean hasTriplets) {
 		if (!hasTripletsSet)
 			this.hasTriplets = hasTriplets;
@@ -612,6 +664,11 @@ public class AbcInfo implements AbcConstants, IBarNumberCache {
 		if (titlePrefix == null || titlePrefix.isEmpty()) {
 			if (metadata.containsKey('T'))
 				return metadata.get('T');
+			if (headerMetadata.containsKey('T'))
+				return headerMetadata.get('T');
+			// No T: at all: the file's name without extension, as for a part without a T:
+			if (abcFiles != null && !abcFiles.isEmpty() && abcFiles.get(0) != null)
+				return abcFiles.get(0).getName().replaceFirst("\\.[^.]*$", "");
 			return "(Untitled)";
 		}
 
@@ -620,17 +677,37 @@ public class AbcInfo implements AbcConstants, IBarNumberCache {
 		return ret;
 	}
 
+	/**
+	 * The start the two titles share, ending where a word ends and outside brackets: "My Song - Flute" and "My Song -
+	 * Fiddle" share "My Song - ", not "My Song - F"; "Song (Flute)" and "Song (Fiddle)" share "Song ", so the parts
+	 * keep their brackets (fourth opinion BUG-16: the parts were "lute" and "iddle").
+	 */
 	private static String longestCommonPrefix(String a, String b) {
-		if (a.length() > b.length())
-			a = a.substring(0, b.length());
-
-		for (int j = 0; j < a.length(); j++) {
-			if (a.charAt(j) != b.charAt(j)) {
-				a = a.substring(0, j);
-				break;
-			}
+		int length = 0;
+		while (length < a.length() && length < b.length() && a.charAt(length) == b.charAt(length))
+			length++;
+		if (length > 0 && Character.isLetterOrDigit(a.charAt(length - 1))
+				&& (wordGoesOn(a, length) || wordGoesOn(b, length))) {
+			// In the middle of a word: back to its start
+			while (length > 0 && Character.isLetterOrDigit(a.charAt(length - 1)))
+				length--;
 		}
-		return a;
+		// Not in brackets: "Song (Lute lead)" and "Song (Lute)" share "Song ", not "Song (Lute"
+		int depth = 0;
+		int open = -1; // Where the outermost bracket still open starts
+		for (int i = 0; i < length; i++) {
+			char c = a.charAt(i);
+			if ("([{".indexOf(c) >= 0 && depth++ == 0)
+				open = i;
+			else if (")]}".indexOf(c) >= 0 && depth > 0)
+				depth--;
+		}
+		return a.substring(0, (depth > 0) ? open : length);
+	}
+
+	/** A letter or digit at the index: the word before it goes on. */
+	private static boolean wordGoesOn(String text, int index) {
+		return index < text.length() && Character.isLetterOrDigit(text.charAt(index));
 	}
 
     public void setPanEvent(MidiEvent panEvent, int trackIndex) {
@@ -656,5 +733,18 @@ public class AbcInfo implements AbcConstants, IBarNumberCache {
 		}
 		
 		return inf;
+	}
+
+	/**
+	 * The length of the converted song in microseconds, including the ring-out of plucked notes: the same as the
+	 * sequence's length, and what %%song-duration says for an ABC exported by Maestro. 0 until AbcToMidi has converted
+	 * the song (e.g. for the playlist's parseAbcMetadata).
+	 */
+	public long getSongLengthMicros() {
+		return songLengthMicros;
+	}
+
+	void setSongLengthMicros(long songLengthMicros) {
+		this.songLengthMicros = songLengthMicros;
 	}
 }

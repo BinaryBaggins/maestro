@@ -98,6 +98,7 @@ public class SequenceDataCache implements MidiConstants, ITempoCache, IBarNumber
 		tickResolution = song.getResolution();
 
 		midiText = new MidiText(this);
+		midiText.setFromAbc(standard == MidiStandard.ABC);
 		
 		/*
 		 * We need to be able to know which tracks have drum notes. We also need to know what instrument voices are used
@@ -493,9 +494,11 @@ public class SequenceDataCache implements MidiConstants, ITempoCache, IBarNumber
 						} else if (!ignoreMidiText && type == META_M_LIVE && m.getData() != null) {			
 							midiText.collectTxt(tick, data, META_M_LIVE, iTrack);
 						} else if (m.getType() == META_COPYRIGHT && tick == 0L && iTrack == 0) {
-							log.finer("\n(c): "+MidiUtils.formatBytes(data));
 							String tmp = "";
-							if (!ignoreMidiText) tmp = MidiUtils.decodeMidiText(data).trim();
+							if (!ignoreMidiText) {
+								tmp = MidiUtils.decodeMidiText(data).trim();
+								midiText.collectTxt(tick, data, META_COPYRIGHT, iTrack);
+							}
 							
 							if (!tmp.isEmpty()) {
 								copyright = tmp;
@@ -621,7 +624,7 @@ public class SequenceDataCache implements MidiConstants, ITempoCache, IBarNumber
 
 		songLengthTicks = lastTick;
 		
-		if (!ignoreMidiText && standard != MidiStandard.ABC) log.info("Lyrics stats: "+midiText.getTextStats());
+		if (!ignoreMidiText) log.info("Lyrics stats: "+midiText.getTextStats());
 	}
 
 	private int getRPN(int port, int channel, long tick, long index) {

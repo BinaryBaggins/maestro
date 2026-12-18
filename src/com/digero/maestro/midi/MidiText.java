@@ -2,6 +2,7 @@ package com.digero.maestro.midi;
 
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.Charset;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -39,6 +40,7 @@ public class MidiText {
 	// language="" means only if language english is specified do we prefer western charset
 	String language = "";
 	Format lastType = null;
+	private boolean fromAbc = false;
 
 	private Map<Charset,Integer> csStats = new HashMap<>();
 	private int csTotal = 0;
@@ -49,6 +51,14 @@ public class MidiText {
 	}
 
 	/**
+	 * The MIDI came from AbcToMidi. Its track 0 then holds the W: lines, the lyrics without timing, and they are shown
+	 * along with the lyrics of the winning track. Track 0 only wins when no other track has lyrics.
+	 */
+	public void setFromAbc(boolean fromAbc) {
+		this.fromAbc = fromAbc;
+	}
+
+	/**
 	 * Autodetect encoding and decode
 	 */
 	private String decode(byte[] data) {
@@ -56,6 +66,11 @@ public class MidiText {
 	}
 
 	private String decode(byte[] data, boolean storeCharset) {
+		if (fromAbc) {
+			// AbcToMidi writes all text as UTF-8 (MidiFactory.createTextMetaEvent), so there's nothing to detect
+			if (storeCharset) mainCharset = StandardCharsets.UTF_8;
+			return new String(data, StandardCharsets.UTF_8);
+		}
 		Pair<String, Charset> result = MidiUtils.decodeMidiText(data, 
 				   "ENGL".equalsIgnoreCase(language)
 				|| "EN".equalsIgnoreCase(language)
@@ -96,6 +111,9 @@ public class MidiText {
 				break;
 			case MidiConstants.META_M_LIVE:
 				fragment.source = Source.MLIVE;
+				break;
+			case MidiConstants.META_COPYRIGHT:
+				fragment.source = Source.COPYRIGHT;
 				break;
 		}
 		//System.out.println("tick="+tick+" txt: "+MidiUtils.formatBytesHexOnly(data)+" type="+fragment.source+" track="+track);
@@ -175,6 +193,11 @@ public class MidiText {
 					if (data.length == 6 && data[2] == (byte) 'E' && data[3] == (byte) 'N' && data[4] == (byte) 'G' && data[5] == (byte) 'L') {
 						fragment.reaction = Reaction.LANGUAGE;
 					}
+				} else if (fragment.source == Source.COPYRIGHT && data.length > 0) {
+					valid = true;
+					offset = 0;
+					fragment.format = Format.UNKNOWN;
+					fragment.reaction = Reaction.MUSIC_RIGHTS;
 				} else if (data[0] == (byte) '@' && data.length >= 2) {
 					valid = true;
 					switch (data[1]) {
@@ -182,7 +205,7 @@ public class MidiText {
 						case 'k':
 							valid = data.length > 2;
 							offset = 2;
-							fragment.reaction = Reaction.RIGHTS;
+							fragment.reaction = Reaction.KARAOKE_RIGHTS;
 							fragment.format = fragment.source == Source.TEXT?Format.SOFT_KARAOKE:Format.TUNE1000;
 							break;
 						case 'L':
@@ -274,7 +297,8 @@ public class MidiText {
 						// we assume that a sentence was broken up, and we stitch it.
 
 						// Found hyphen. Stitching them together:
-						if (fragment.sylineBytes != null && fragment.sylineBytes.length > 0) {
+						// Found hyphen. Stitching them together (sylineBytes isn't set yet, it's taken from data below):
+						if (data.length - offset > 0) {
 							fragment.reaction = Reaction.SYLLABLE; // Downgrade to a simple syllable
 							log.fine("Merged hyphenated newline (converted to syllable): " + last);
 						}
@@ -446,9 +470,13 @@ public class MidiText {
 	 * Or sometimes they are just copies.
 	 */
 	private int calcWinningTrack() {
+		// From ABC, track 0 has the W: lines; it's shown anyway, so it only wins when no other track has lyrics
+		boolean otherTrackHasLyrics = trackStats.entrySet().stream().anyMatch(e -> e.getKey() != 0 && e.getValue() > 0);
 		int winner = 0;
 		int count = 0;
 		for (Entry<Integer, Integer> entry : trackStats.entrySet()) {
+			if (fromAbc && entry.getKey() == 0 && otherTrackHasLyrics)
+				continue;
 			if (entry.getValue() >= count) {
 				winner = entry.getKey();
 				count = entry.getValue();
@@ -523,16 +551,21 @@ public class MidiText {
 				case TITLE:
 					str.append("Title: ").append(decode(fraction.sylineBytes)).append("\n");
 					break;
-				case RIGHTS:
-					//str += "Lyrics copyright: "+decode(fraction.sylineBytes)+"\n";
+				case KARAOKE_RIGHTS:
+					str.append("Lyrics copyright: "+decode(fraction.sylineBytes)).append("\n");
+					break;
+				case MUSIC_RIGHTS:
+					str.append("Copyright: "+decode(fraction.sylineBytes)).append("\n");
 					break;
 				case LANGUAGE:
 					str.append("Language: ").append(decode(fraction.sylineBytes)).append("\n");
 					break;
 				case INFO:
 					str.append("Info: ").append(decode(fraction.sylineBytes)).append("\n");
+					//break; // bug. not fixed as it would make comparing lyrics to notes (where lyrics used to live) fail, and populate notes.
 				case META_LINE:
 					str.append(fraction.prefix).append(decode(fraction.sylineBytes)).append("\n");
+					break;
 				default:
 					break;
 			}
@@ -571,7 +604,8 @@ public class MidiText {
                     case LANGUAGE -> "Language: " + decode(fraction.sylineBytes);
                     case INFO -> "Info: " + decode(fraction.sylineBytes);
                     case META_LINE -> fraction.prefix + decode(fraction.sylineBytes);
-                    case RIGHTS -> "Lyrics Copyrights: " + decode(fraction.sylineBytes);
+                    case KARAOKE_RIGHTS -> "Lyrics Copyrights: " + decode(fraction.sylineBytes);
+					case MUSIC_RIGHTS -> "Copyrights: " + decode(fraction.sylineBytes);
 					case WRITER -> "Writer: " + decode(fraction.sylineBytes);
 					case VERSION -> "Version: " + decode(fraction.sylineBytes);
 					default -> "";
@@ -695,7 +729,7 @@ public class MidiText {
 	}
 
 	private boolean isMetadata(Reaction r) {
-		return r == Reaction.TITLE || r == Reaction.RIGHTS || r == Reaction.LANGUAGE ||
+		return r == Reaction.TITLE || r == Reaction.KARAOKE_RIGHTS || r == Reaction.MUSIC_RIGHTS || r == Reaction.LANGUAGE ||
 				r == Reaction.INFO || r == Reaction.META_LINE || r == Reaction.VERSION || r == Reaction.WRITER;
 	}
 
@@ -786,7 +820,7 @@ public class MidiText {
 		public enum Reaction {
 			// the order matters
 			TITLE,
-			RIGHTS,
+			KARAOKE_RIGHTS,
 			LANGUAGE,
 			INFO,
 			VERSION,
@@ -804,8 +838,9 @@ public class MidiText {
 			CLEAR_NEW,//clear screen
 			NEWLINE_NEW,// newline
 			CHORD,
-			SYNC // highlight next full line
-			, META_LINE // M-LIVE
+			SYNC, // highlight next full line
+			META_LINE, // M-LIVE
+			MUSIC_RIGHTS
 			
 			// in modern Tune1000 kar, newline is sometimes at same tick as syllable, meaning syllable first, then newline.
 			// in older Soft Karaoke kar, newline is sometimes at same tick as syllable, meaning newline first, then syllable.
@@ -817,7 +852,8 @@ public class MidiText {
 			TEXT,
 			MARK, 
 			CUE,
-			MLIVE
+			MLIVE,
+			COPYRIGHT
 		}
 		public enum Format {
 			SOFT_KARAOKE,
